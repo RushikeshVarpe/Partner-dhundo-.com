@@ -1,0 +1,453 @@
+import os, textwrap, zipfile
+
+base = "/mnt/data/rishta_matrimony"
+os.makedirs(base, exist_ok=True)
+files = {
+"package.json": r'''{
+  "name": "rishta-matrimony",
+  "version": "1.0.0",
+  "description": "Full-stack Indian matrimonial website starter",
+  "main": "server.js",
+  "scripts": { "start": "node server.js", "dev": "node --watch server.js" },
+  "dependencies": {
+    "bcryptjs": "^2.4.3",
+    "better-sqlite3": "^11.8.1",
+    "connect-sqlite3": "^0.9.15",
+    "dotenv": "^16.4.7",
+    "express": "^4.21.2",
+    "express-session": "^1.18.1",
+    "helmet": "^8.0.0",
+    "multer": "^1.4.5-lts.1"
+  }
+}''',
+".env.example": r'''PORT=3000
+SESSION_SECRET=replace-this-with-a-long-random-secret
+NODE_ENV=development''',
+".gitignore": r'''node_modules/
+.env
+data/
+uploads/*
+!uploads/.gitkeep''',
+"server.js": r'''require("dotenv").config();
+const express = require("express");
+const session = require("express-session");
+const SQLiteStore = require("connect-sqlite3")(session);
+const Database = require("better-sqlite3");
+const bcrypt = require("bcryptjs");
+const multer = require("multer");
+const helmet = require("helmet");
+const path = require("path");
+const fs = require("fs");
+
+const app = express();
+const PORT = process.env.PORT || 3000;
+const ROOT = __dirname;
+const dataDir = path.join(ROOT, "data");
+const uploadDir = path.join(ROOT, "uploads");
+fs.mkdirSync(dataDir, { recursive: true });
+fs.mkdirSync(uploadDir, { recursive: true });
+
+const db = new Database(path.join(dataDir, "rishta.db"));
+db.pragma("journal_mode = WAL");
+db.exec(`
+CREATE TABLE IF NOT EXISTS users (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL,
+  email TEXT NOT NULL UNIQUE,
+  password_hash TEXT NOT NULL,
+  age INTEGER,
+  gender TEXT,
+  city TEXT,
+  profession TEXT,
+  about TEXT,
+  photo TEXT,
+  created_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+`);
+
+app.use(helmet({ crossOriginResourcePolicy: { policy: "cross-origin" } }));
+app.use(express.json({ limit: "1mb" }));
+app.use(express.urlencoded({ extended: true }));
+app.use(session({
+  store: new SQLiteStore({ db: "sessions.sqlite", dir: dataDir }),
+  secret: process.env.SESSION_SECRET || "dev-only-change-this-secret",
+  resave: false,
+  saveUninitialized: false,
+  cookie: {
+    httpOnly: true,
+    sameSite: "lax",
+    secure: process.env.NODE_ENV === "production",
+    maxAge: 7 * 24 * 60 * 60 * 1000
+  }
+}));
+
+const storage = multer.diskStorage({
+  destination: (_req, _file, cb) => cb(null, uploadDir),
+  filename: (_req, file, cb) => {
+    const ext = path.extname(file.originalname).toLowerCase();
+    cb(null, `${Date.now()}-${Math.random().toString(16).slice(2)}${ext}`);
+  }
+});
+const upload = multer({
+  storage,
+  limits: { fileSize: 5 * 1024 * 1024 },
+  fileFilter: (_req, file, cb) => {
+    if (!["image/jpeg", "image/png", "image/webp"].includes(file.mimetype)) {
+      return cb(new Error("Upload a JPG, PNG or WEBP image."));
+    }
+    cb(null, true);
+  }
+});
+
+app.use("/uploads", express.static(uploadDir));
+app.use(express.static(path.join(ROOT, "public")));
+
+function safeUser(row) {
+  if (!row) return null;
+  const { password_hash, ...user } = row;
+  return user;
+}
+function requireAuth(req, res, next) {
+  if (!req.session.userId) return res.status(401).json({ error: "Please log in first." });
+  next();
+}
+
+app.post("/api/signup", async (req, res) => {
+  try {
+    const { name, email, password } = req.body;
+    if (!name?.trim() || !email?.trim() || !password || password.length < 8) {
+      return res.status(400).json({ error: "Enter your name, email and a password of at least 8 characters." });
+    }
+    const hash = await bcrypt.hash(password, 12);
+    const result = db.prepare("INSERT INTO users (name,email,password_hash) VALUES (?,?,?)")
+      .run(name.trim(), email.trim().toLowerCase(), hash);
+    req.session.userId = result.lastInsertRowid;
+    res.status(201).json({ user: safeUser(db.prepare("SELECT * FROM users WHERE id=?").get(req.session.userId)) });
+  } catch (err) {
+    if (String(err).includes("UNIQUE")) return res.status(409).json({ error: "That email is already registered." });
+    res.status(500).json({ error: "Could not create your account." });
+  }
+});
+
+app.post("/api/login", async (req, res) => {
+  const { email, password } = req.body;
+  const user = db.prepare("SELECT * FROM users WHERE email=?").get((email || "").trim().toLowerCase());
+  if (!user || !(await bcrypt.compare(password || "", user.password_hash))) {
+    return res.status(401).json({ error: "Incorrect email or password." });
+  }
+  req.session.userId = user.id;
+  res.json({ user: safeUser(user) });
+});
+
+app.post("/api/logout", (req, res) => {
+  req.session.destroy(() => {
+    res.clearCookie("connect.sid");
+    res.json({ message: "Logged out." });
+  });
+});
+
+app.get("/api/me", (req, res) => {
+  if (!req.session.userId) return res.json({ user: null });
+  const user = db.prepare("SELECT * FROM users WHERE id=?").get(req.session.userId);
+  res.json({ user: safeUser(user) });
+});
+
+app.put("/api/profile", requireAuth, upload.single("photo"), (req, res) => {
+  const { name, age, gender, city, profession, about } = req.body;
+  if (!name?.trim()) return res.status(400).json({ error: "Name is required." });
+  const existing = db.prepare("SELECT photo FROM users WHERE id=?").get(req.session.userId);
+  const photo = req.file ? `/uploads/${req.file.filename}` : existing.photo;
+  db.prepare(`UPDATE users SET name=?, age=?, gender=?, city=?, profession=?, about=?, photo=? WHERE id=?`)
+    .run(name.trim(), age ? Number(age) : null, gender || null, city || null,
+      profession || null, about || null, photo, req.session.userId);
+  res.json({ user: safeUser(db.prepare("SELECT * FROM users WHERE id=?").get(req.session.userId)) });
+});
+
+app.get("/api/profiles", (req, res) => {
+  const rows = db.prepare(`SELECT id,name,age,gender,city,profession,about,photo
+    FROM users WHERE id != COALESCE(?, -1) ORDER BY created_at DESC LIMIT 30`)
+    .all(req.session.userId || null);
+  res.json({ profiles: rows });
+});
+
+app.use((err, _req, res, _next) => {
+  if (err instanceof multer.MulterError && err.code === "LIMIT_FILE_SIZE") {
+    return res.status(400).json({ error: "Photo must be smaller than 5 MB." });
+  }
+  res.status(400).json({ error: err.message || "Something went wrong." });
+});
+
+app.listen(PORT, () => console.log(`Rishta is running at http://localhost:${PORT}`));
+''',
+"public/index.html": r'''<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="theme-color" content="#fffaf6" />
+  <title>Rishta — Meaningful connections, beautiful beginnings</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Playfair+Display:wght@500;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="announcement">A more thoughtful way to find your person <span>✦</span> Made for modern India</div>
+  <header class="nav wrap">
+    <a class="brand" href="#"><span class="brand-mark">रि</span> rishta<span class="brand-dot">.</span></a>
+    <nav><a href="#how">How it works</a><a href="#matches">Explore profiles</a><a href="#stories">Success stories</a></nav>
+    <div class="nav-actions"><button class="btn btn-quiet" data-open="login">Log in</button><button class="btn btn-dark" data-open="signup">Create account <span>↗</span></button></div>
+    <button class="mobile-menu" aria-label="Open menu">☰</button>
+  </header>
+
+  <main>
+    <section class="hero wrap">
+      <div class="hero-copy">
+        <div class="eyebrow"><span class="spark">✦</span> YOUR STORY STARTS HERE</div>
+        <h1>Not just a match.<br><em>A meaningful</em> beginning.</h1>
+        <p class="hero-lede">Meet people who share your values, celebrate your individuality, and are ready to build something real.</p>
+        <div class="hero-actions"><button class="btn btn-primary" data-open="signup">Find your person <span>↗</span></button><a class="text-link" href="#how">Discover how it works <span>→</span></a></div>
+        <div class="trust-row"><div class="avatar-stack"><i>R</i><i>A</i><i>S</i><i>+</i></div><div><strong>Real people. Real intentions.</strong><small>Profiles built around more than photographs.</small></div></div>
+      </div>
+      <div class="hero-visual">
+        <div class="visual-orbit orbit-one"></div><div class="visual-orbit orbit-two"></div>
+        <div class="photo-main"><img src="https://images.unsplash.com/photo-1519741497674-611481863552?auto=format&fit=crop&w=1000&q=85" alt="Indian couple celebrating a wedding" /></div>
+        <div class="photo-small"><img src="https://images.unsplash.com/photo-1532712938310-34cb3982ef74?auto=format&fit=crop&w=500&q=85" alt="Indian wedding celebration" /></div>
+        <div class="floating-note note-top"><span>✧</span><div><b>Made for meaningful</b><small>connections, not swipes</small></div></div>
+        <div class="floating-note note-bottom"><span class="heart">♡</span><div><b>Your next chapter</b><small>could start today</small></div></div>
+        <div class="hero-stamp">दिल से<br><small>made with care</small></div>
+      </div>
+    </section>
+
+    <section class="stats wrap"><div><strong>01</strong><span>Thoughtful profiles</span></div><div><strong>02</strong><span>Values-first discovery</span></div><div><strong>03</strong><span>Your pace, your choice</span></div></section>
+
+    <section class="section wrap" id="how">
+      <div class="section-heading"><div><div class="eyebrow">A BETTER WAY TO BEGIN</div><h2>Simple steps.<br><em>Real possibilities.</em></h2></div><p>Finding a life partner is personal. Your experience should be, too.</p></div>
+      <div class="steps"><article class="step-card"><span class="step-no">01 / CREATE</span><div class="step-icon">✧</div><h3>Tell your story</h3><p>Build a profile that reflects your personality, values and what matters to you.</p></article><article class="step-card featured"><span class="step-no">02 / DISCOVER</span><div class="step-icon">♡</div><h3>Meet with intention</h3><p>Explore profiles and learn about people beyond the first impression.</p></article><article class="step-card"><span class="step-no">03 / CONNECT</span><div class="step-icon">↗</div><h3>Start a conversation</h3><p>Take the next step when it feels right. No pressure, just possibility.</p></article></div>
+    </section>
+
+    <section class="matches-section" id="matches"><div class="wrap">
+      <div class="section-heading"><div><div class="eyebrow">A GLIMPSE OF THE COMMUNITY</div><h2>People, not <em>profiles.</em></h2></div><p>Get started to create your own profile and discover the community.</p></div>
+      <div id="profile-grid" class="profile-grid"><div class="profile-placeholder"><span>✧</span><h3>Your community begins here</h3><p>Create an account to add your profile and explore people who are looking for a meaningful connection.</p><button class="btn btn-dark" data-open="signup">Join Rishta ↗</button></div></div>
+    </div></section>
+
+    <section class="quote-section wrap" id="stories"><div class="quote-mark">“</div><blockquote>Some of the best stories begin with a simple hello.</blockquote><p>Make space for a connection that feels like you.</p><button class="btn btn-primary" data-open="signup">Begin your story ↗</button></section>
+  </main>
+
+  <footer class="footer"><div class="wrap footer-inner"><a class="brand" href="#"><span class="brand-mark">रि</span> rishta<span class="brand-dot">.</span></a><span>Thoughtfully made for modern India.</span><span>© 2026 Rishta. Demo project.</span></div></footer>
+
+  <div class="modal-backdrop" id="auth-modal" aria-hidden="true">
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+      <button class="modal-close" aria-label="Close">×</button>
+      <div class="modal-kicker">YOUR NEXT CHAPTER</div><h2 id="modal-title">Welcome to <em>Rishta.</em></h2><p class="modal-intro">A little about you. A world of possibilities.</p>
+      <div class="tabs"><button class="tab active" data-tab="signup">Create account</button><button class="tab" data-tab="login">Log in</button></div>
+      <form id="auth-form">
+        <div class="field signup-only"><label for="auth-name">Your name</label><input id="auth-name" name="name" placeholder="e.g. Aditi Sharma" autocomplete="name"></div>
+        <div class="field"><label for="auth-email">Email address</label><input id="auth-email" name="email" type="email" placeholder="you@example.com" required autocomplete="email"></div>
+        <div class="field"><label for="auth-password">Password</label><input id="auth-password" name="password" type="password" placeholder="At least 8 characters" required minlength="8" autocomplete="current-password"></div>
+        <p class="form-message" id="auth-message"></p><button class="btn btn-primary btn-full" type="submit" id="auth-submit">Create my account ↗</button>
+      </form>
+      <small class="fine-print">By continuing, you agree to use this demo respectfully. Never share sensitive personal information publicly.</small>
+    </div>
+  </div>
+
+  <div class="modal-backdrop" id="profile-modal" aria-hidden="true">
+    <div class="modal profile-modal" role="dialog" aria-modal="true" aria-labelledby="profile-title">
+      <button class="modal-close" aria-label="Close">×</button><div class="modal-kicker">MAKE IT YOURS</div><h2 id="profile-title">Your <em>profile.</em></h2><p class="modal-intro">Add a few details so people can get to know you.</p>
+      <form id="profile-form" enctype="multipart/form-data">
+        <div class="photo-upload"><div class="photo-preview" id="photo-preview">＋</div><label class="upload-label" for="profile-photo">Upload your photo <small>JPG, PNG or WEBP · max 5 MB</small></label><input id="profile-photo" name="photo" type="file" accept="image/jpeg,image/png,image/webp"></div>
+        <div class="form-grid"><div class="field"><label>Name</label><input name="name" id="p-name" required></div><div class="field"><label>Age</label><input name="age" type="number" min="18" max="100" placeholder="Age"></div><div class="field"><label>Gender</label><select name="gender"><option value="">Select</option><option>Woman</option><option>Man</option><option>Other</option></select></div><div class="field"><label>City</label><input name="city" placeholder="e.g. Pune"></div><div class="field full"><label>Profession</label><input name="profession" placeholder="What do you do?"></div><div class="field full"><label>About you</label><textarea name="about" rows="3" maxlength="500" placeholder="A little about your interests, values and what you are looking for..."></textarea></div></div>
+        <p class="form-message" id="profile-message"></p><button class="btn btn-primary btn-full" type="submit">Save my profile ↗</button>
+      </form>
+    </div>
+  </div>
+  <div class="toast" id="toast"></div>
+  <script src="/app.js"></script>
+</body>
+</html>''',
+"public/styles.css": r''' :root{--ink:#29231f;--muted:#81766f;--cream:#fffaf6;--paper:#fff;--rose:#b85e57;--rose-dark:#984943;--peach:#f3ded4;--line:#eee4dd;--serif:"Playfair Display",Georgia,serif;--sans:"DM Sans",Arial,sans-serif}*{box-sizing:border-box}html{scroll-behavior:smooth}body{margin:0;background:var(--cream);color:var(--ink);font-family:var(--sans);font-size:14px}.wrap{width:min(1160px,calc(100% - 64px));margin:auto}.announcement{text-align:center;background:#352b27;color:#f9eee7;padding:9px 16px;font-size:11px;letter-spacing:.07em}.announcement span{color:#e8a99a;margin:0 8px}.nav{height:82px;display:flex;align-items:center;justify-content:space-between}.brand{font-family:var(--serif);font-size:27px;font-weight:700;letter-spacing:-1.5px;color:var(--ink);text-decoration:none}.brand-mark{display:inline-grid;place-items:center;background:var(--rose);color:white;border-radius:50%;width:29px;height:29px;font-family:var(--sans);font-size:15px;margin-right:5px}.brand-dot{color:var(--rose)}nav{display:flex;gap:34px}nav a,.text-link{color:#635952;text-decoration:none;font-size:12px}nav a:hover,.text-link:hover{color:var(--rose)}.nav-actions{display:flex;align-items:center;gap:10px}.btn{border:0;border-radius:4px;padding:13px 19px;font:600 12px var(--sans);cursor:pointer;transition:transform .25s,background .25s,box-shadow .25s}.btn:hover{transform:translateY(-2px)}.btn-dark{background:#352b27;color:#fff}.btn-dark:hover{background:#51413a}.btn-quiet{background:transparent;color:var(--ink)}.btn-primary{background:var(--rose);color:white;box-shadow:0 8px 20px #b85e5725}.btn-primary:hover{background:var(--rose-dark);box-shadow:0 10px 25px #b85e5740}.btn span{margin-left:13px}.mobile-menu{display:none;background:none;border:0;font-size:22px}.hero{min-height:570px;display:grid;grid-template-columns:1fr 1fr;align-items:center;padding-top:35px;padding-bottom:45px}.hero-copy{padding:20px 0 20px 5px;position:relative;z-index:2}.eyebrow,.modal-kicker{font-size:10px;font-weight:700;letter-spacing:.17em;color:var(--rose);margin-bottom:20px}.spark{font-size:17px;margin-right:8px}.hero h1{font:600 clamp(42px,5.2vw,67px)/1.12 var(--serif);letter-spacing:-2.4px;margin:0 0 22px}.hero h1 em,h2 em{font-weight:500;color:var(--rose)}.hero-lede{max-width:440px;color:var(--muted);font-size:14px;line-height:1.9;margin-bottom:30px}.hero-actions{display:flex;align-items:center;gap:25px}.text-link{border-bottom:1px solid #cbbab0;padding-bottom:5px}.trust-row{display:flex;align-items:center;gap:14px;margin-top:45px}.avatar-stack{display:flex;padding-left:4px}.avatar-stack i{font-style:normal;width:28px;height:28px;border-radius:50%;border:2px solid var(--cream);margin-left:-5px;background:#e8c6b9;color:#704e44;display:grid;place-items:center;font-size:10px}.avatar-stack i:nth-child(2){background:#d8b9a3}.avatar-stack i:nth-child(3){background:#b7c0a7}.avatar-stack i:nth-child(4){background:#4b3c35;color:#fff}.trust-row strong,.trust-row small{display:block}.trust-row strong{font-size:11px}.trust-row small{font-size:10px;color:var(--muted);margin-top:4px}.hero-visual{height:475px;position:relative;display:flex;align-items:center;justify-content:center}.visual-orbit{position:absolute;border:1px solid #ead8ce;border-radius:50%;transform:rotate(-18deg)}.orbit-one{width:470px;height:390px}.orbit-two{width:390px;height:480px;transform:rotate(25deg)}.photo-main{position:relative;width:300px;height:390px;border-radius:150px 150px 8px 8px;overflow:hidden;z-index:1;box-shadow:0 25px 55px #53372b25}.photo-main img,.photo-small img{width:100%;height:100%;object-fit:cover}.photo-main img{object-position:center}.photo-small{position:absolute;z-index:2;width:150px;height:185px;right:1%;bottom:15px;border:7px solid var(--cream);border-radius:80px 80px 5px 5px;overflow:hidden;box-shadow:0 12px 35px #53372b25;animation:float 6s ease-in-out infinite}.floating-note{position:absolute;z-index:3;display:flex;align-items:center;gap:10px;background:#fffdfb;padding:13px 16px;box-shadow:0 10px 35px #503b2d16;border:1px solid #f1e7df;border-radius:5px;animation:float 5s ease-in-out infinite}.floating-note>span{font-size:23px;color:var(--rose)}.floating-note b,.floating-note small{display:block;white-space:nowrap}.floating-note b{font-size:10px}.floating-note small{font-size:9px;color:var(--muted);margin-top:4px}.note-top{top:65px;left:-10px}.note-bottom{bottom:65px;left:0;animation-delay:-2s}.floating-note .heart{font-size:25px}.hero-stamp{position:absolute;right:7%;top:25px;border:1px solid #d7b7a9;color:var(--rose);width:75px;height:75px;border-radius:50%;display:grid;place-content:center;text-align:center;font-family:var(--serif);font-size:17px;transform:rotate(12deg);z-index:3}.hero-stamp small{font:8px var(--sans);letter-spacing:.05em}.stats{border-top:1px solid var(--line);border-bottom:1px solid var(--line);display:grid;grid-template-columns:repeat(3,1fr);padding:22px 5px}.stats div{display:flex;align-items:center;gap:15px;justify-content:center;border-right:1px solid var(--line)}.stats div:last-child{border:0}.stats strong{font:24px var(--serif);color:var(--rose)}.stats span{font-size:11px;color:var(--muted)}.section{padding-top:110px;padding-bottom:110px}.section-heading{display:flex;justify-content:space-between;align-items:end;margin-bottom:38px}.section-heading .eyebrow{margin-bottom:13px}.section-heading h2{font:600 43px/1.15 var(--serif);letter-spacing:-1px;margin:0}.section-heading>p{max-width:300px;color:var(--muted);font-size:12px;line-height:1.8;margin:0 0 5px}.steps{display:grid;grid-template-columns:repeat(3,1fr);gap:16px}.step-card{background:#fff;border:1px solid var(--line);padding:29px 28px 32px;min-height:230px;transition:transform .3s,box-shadow .3s}.step-card:hover{transform:translateY(-6px);box-shadow:0 15px 35px #5c3a2710}.step-card.featured{background:#f5e8e1;border-color:#f5e8e1}.step-no{font-size:9px;letter-spacing:.15em;color:var(--rose);font-weight:700}.step-icon{font:34px var(--serif);color:var(--rose);margin:26px 0 13px}.step-card h3{font:600 20px var(--serif);margin:0 0 10px}.step-card p{font-size:11px;color:var(--muted);line-height:1.8;max-width:270px;margin:0}.matches-section{background:#f5eee8;padding:85px 0}.profile-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:18px}.profile-placeholder{grid-column:1/-1;text-align:center;background:#fffaf6;border:1px dashed #d9c5b8;padding:55px 20px}.profile-placeholder>span{font-size:30px;color:var(--rose)}.profile-placeholder h3{font:24px var(--serif);margin:12px 0}.profile-placeholder p{color:var(--muted);font-size:12px;max-width:420px;margin:0 auto 20px;line-height:1.8}.profile-card{background:white;overflow:hidden;border:1px solid #eadfd7}.profile-card img{width:100%;height:240px;object-fit:cover}.profile-card-body{padding:17px}.profile-card h3{font:21px var(--serif);margin:0 0 6px}.profile-meta{color:var(--rose);font-size:10px}.profile-card p{color:var(--muted);font-size:11px;line-height:1.6}.quote-section{text-align:center;padding:100px 20px}.quote-mark{font:80px/.7 var(--serif);color:#d6a79a}.quote-section blockquote{font:500 clamp(25px,4vw,39px)/1.35 var(--serif);max-width:680px;margin:20px auto}.quote-section p{color:var(--muted);font-size:12px;margin:18px 0 25px}.footer{background:#352b27;color:#d9cbc2;padding:25px 0}.footer-inner{display:flex;justify-content:space-between;align-items:center}.footer .brand{color:#fff;font-size:23px}.footer .brand-mark{background:#b85e57}.footer-inner>span{font-size:10px;color:#b6a69c}.modal-backdrop{position:fixed;inset:0;background:#2018149c;z-index:20;display:none;align-items:center;justify-content:center;padding:20px;backdrop-filter:blur(5px)}.modal-backdrop.open{display:flex;animation:fade .2s}.modal{background:var(--cream);width:min(440px,100%);max-height:92vh;overflow:auto;padding:34px 38px;position:relative;box-shadow:0 25px 80px #0003;animation:rise .3s}.modal-close{position:absolute;right:17px;top:13px;border:0;background:none;font-size:25px;color:#786c64;cursor:pointer}.modal-kicker{margin:0 0 12px}.modal h2{font:600 32px var(--serif);margin:0}.modal-intro{font-size:11px;color:var(--muted);margin:8px 0 22px}.tabs{display:grid;grid-template-columns:1fr 1fr;border-bottom:1px solid var(--line);margin-bottom:20px}.tab{border:0;background:none;padding:12px;color:var(--muted);font:600 11px var(--sans);cursor:pointer;border-bottom:2px solid transparent}.tab.active{color:var(--rose);border-color:var(--rose)}.field{display:flex;flex-direction:column;gap:7px;margin-bottom:14px}.field label{font-size:10px;font-weight:700;color:#64574f}.field input,.field select,.field textarea{width:100%;border:1px solid #e6d9d0;background:white;padding:12px 13px;font:12px var(--sans);color:var(--ink);outline:none;border-radius:2px}.field input:focus,.field textarea:focus,.field select:focus{border-color:var(--rose)}.form-message{font-size:11px;color:var(--rose);min-height:14px}.btn-full{width:100%;padding:15px}.fine-print{display:block;color:#988b82;font-size:9px;line-height:1.6;margin-top:15px}.profile-modal{width:min(570px,100%)}.photo-upload{display:flex;align-items:center;gap:14px;padding:13px;background:#f5eee8;margin-bottom:18px}.photo-preview{width:55px;height:55px;border-radius:50%;background:#e8d5ca;display:grid;place-items:center;color:var(--rose);font-size:22px;overflow:hidden}.photo-preview img{width:100%;height:100%;object-fit:cover}.upload-label{font-size:11px;font-weight:700;cursor:pointer}.upload-label small{display:block;color:var(--muted);font-size:9px;font-weight:400;margin-top:5px}.photo-upload input{max-width:150px;font-size:9px}.form-grid{display:grid;grid-template-columns:1fr 1fr;gap:0 13px}.field.full{grid-column:1/-1}.toast{position:fixed;bottom:25px;left:50%;transform:translate(-50%,20px);background:#352b27;color:white;padding:12px 20px;font-size:11px;opacity:0;pointer-events:none;transition:.25s;z-index:50}.toast.show{opacity:1;transform:translate(-50%,0)}@keyframes float{0%,100%{transform:translateY(0)}50%{transform:translateY(-10px)}}@keyframes fade{from{opacity:0}to{opacity:1}}@keyframes rise{from{opacity:0;transform:translateY(15px)}to{opacity:1;transform:translateY(0)}}@media(max-width:800px){.wrap{width:min(100% - 36px,600px)}nav{display:none}.nav-actions{margin-left:auto;margin-right:14px}.mobile-menu{display:block}.hero{grid-template-columns:1fr;padding-top:55px}.hero-copy{padding:0}.hero-visual{height:430px;margin-top:25px}.photo-main{height:350px;width:265px}.orbit-one{width:350px}.orbit-two{height:410px}.note-top{left:0}.note-bottom{left:0}.section{padding-top:75px;padding-bottom:75px}.section-heading{align-items:start;gap:20px;flex-direction:column}.steps{grid-template-columns:1fr}.step-card{min-height:0}.profile-grid{grid-template-columns:1fr 1fr}.footer-inner{gap:15px;flex-wrap:wrap}.footer-inner>span:last-child{width:100%}}@media(max-width:480px){.announcement{font-size:9px}.nav{height:70px}.nav-actions .btn-quiet{display:none}.nav-actions .btn{padding:11px 13px;font-size:10px}.hero h1{font-size:44px}.hero-visual{height:370px}.photo-main{width:230px;height:315px}.photo-small{width:115px;height:145px;right:-2px}.floating-note{padding:10px}.note-top{top:30px;left:-5px}.note-bottom{bottom:32px;left:-8px}.hero-stamp{right:0;width:60px;height:60px;font-size:14px}.stats{padding:17px 0}.stats div{gap:7px;flex-direction:column;text-align:center}.stats strong{font-size:20px}.stats span{font-size:9px}.section-heading h2{font-size:36px}.profile-grid{grid-template-columns:1fr}.modal{padding:30px 22px}.form-grid{grid-template-columns:1fr}.field.full{grid-column:auto}.footer-inner{justify-content:center;text-align:center}.footer-inner>span{width:100%}}''',
+"public/app.js": r'''const modal = document.getElementById("auth-modal");
+const profileModal = document.getElementById("profile-modal");
+let authMode = "signup";
+let currentUser = null;
+
+function showModal(el) { el.classList.add("open"); el.setAttribute("aria-hidden", "false"); }
+function hideModal(el) { el.classList.remove("open"); el.setAttribute("aria-hidden", "true"); }
+function toast(message) {
+  const el = document.getElementById("toast");
+  el.textContent = message; el.classList.add("show");
+  setTimeout(() => el.classList.remove("show"), 2800);
+}
+function setAuthMode(mode) {
+  authMode = mode;
+  document.querySelectorAll(".tab").forEach(t => t.classList.toggle("active", t.dataset.tab === mode));
+  document.querySelectorAll(".signup-only").forEach(el => el.style.display = mode === "signup" ? "" : "none");
+  document.getElementById("auth-name").required = mode === "signup";
+  document.getElementById("modal-title").innerHTML = mode === "signup" ? "Welcome to <em>Rishta.</em>" : "Welcome <em>back.</em>";
+  document.getElementById("auth-submit").textContent = mode === "signup" ? "Create my account ↗" : "Log in ↗";
+  document.getElementById("auth-message").textContent = "";
+}
+document.querySelectorAll("[data-open]").forEach(btn => btn.addEventListener("click", () => {
+  setAuthMode(btn.dataset.open); showModal(modal);
+}));
+document.querySelectorAll(".tab").forEach(btn => btn.addEventListener("click", () => setAuthMode(btn.dataset.tab)));
+document.querySelectorAll(".modal-close").forEach(btn => btn.addEventListener("click", () => {
+  hideModal(btn.closest(".modal-backdrop"));
+}));
+document.querySelectorAll(".modal-backdrop").forEach(bg => bg.addEventListener("click", e => {
+  if (e.target === bg) hideModal(bg);
+}));
+document.addEventListener("keydown", e => {
+  if (e.key === "Escape") { hideModal(modal); hideModal(profileModal); }
+});
+
+document.getElementById("auth-form").addEventListener("submit", async e => {
+  e.preventDefault();
+  const form = new FormData(e.currentTarget);
+  const payload = Object.fromEntries(form.entries());
+  const message = document.getElementById("auth-message");
+  message.textContent = "Please wait...";
+  try {
+    const response = await fetch(`/api/${authMode}`, {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload)
+    });
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.error || "Request failed.");
+    currentUser = data.user;
+    hideModal(modal);
+    e.currentTarget.reset();
+    toast(authMode === "signup" ? "Account created. Complete your profile." : "Welcome back.");
+    openProfileEditor();
+  } catch (err) { message.textContent = err.message; }
+});
+
+function openProfileEditor() {
+  const form = document.getElementById("profile-form");
+  form.elements.name.value = currentUser?.name || "";
+  form.elements.age.value = currentUser?.age || "";
+  form.elements.gender.value = currentUser?.gender || "";
+  form.elements.city.value = currentUser?.city || "";
+  form.elements.profession.value = currentUser?.profession || "";
+  form.elements.about.value = currentUser?.about || "";
+  if (currentUser?.photo) document.getElementById("photo-preview").innerHTML = `<img src="${currentUser.photo}" alt="Profile preview">`;
+  showModal(profileModal);
+}
+document.getElementById("profile-photo").addEventListener("change", e => {
+  const file = e.target.files[0];
+  if (!file) return;
+  if (file.size > 5 * 1024 * 1024) { document.getElementById("profile-message").textContent = "Photo must be smaller than 5 MB."; e.target.value = ""; return; }
+  document.getElementById("photo-preview").innerHTML = `<img src="${URL.createObjectURL(file)}" alt="Photo preview">`;
+});
+document.getElementById("profile-form").addEventListener("submit", async e => {
+  e.preventDefault();
+  const message = document.getElementById("profile-message");
+  message.textContent = "Saving profile...";
+  try {
+    const response = await fetch("/api/profile", { method: "PUT", body: new FormData(e.currentTarget) });
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.error || "Could not save profile.");
+    currentUser = data.user;
+    hideModal(profileModal); toast("Your profile has been saved.");
+    renderProfiles();
+  } catch (err) { message.textContent = err.message; }
+});
+
+async function renderProfiles() {
+  const grid = document.getElementById("profile-grid");
+  try {
+    const response = await fetch("/api/profiles");
+    const data = await response.json();
+    if (!data.profiles?.length) return;
+    grid.innerHTML = data.profiles.map(p => `
+      <article class="profile-card">
+        <img src="${p.photo || "https://images.unsplash.com/photo-1534528741775-53994a69daeb?auto=format&fit=crop&w=700&q=80"}" alt="Profile photo">
+        <div class="profile-card-body"><h3>${escapeHtml(p.name)}${p.age ? `, ${p.age}` : ""}</h3>
+        <div class="profile-meta">${[p.city,p.profession].filter(Boolean).map(escapeHtml).join(" · ") || "New member"}</div>
+        <p>${escapeHtml(p.about || "A new member of the Rishta community.")}</p></div>
+      </article>`).join("");
+  } catch { /* Keep the introductory placeholder visible if the API is unavailable. */ }
+}
+function escapeHtml(value) {
+  return String(value ?? "").replace(/[&<>"']/g, c => ({ "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;", "'":"&#39;" }[c]));
+}
+async function init() {
+  try {
+    const response = await fetch("/api/me");
+    const data = await response.json();
+    currentUser = data.user;
+    if (currentUser) {
+      const actions = document.querySelector(".nav-actions");
+      actions.innerHTML = `<button class="btn btn-quiet" id="edit-profile">Edit profile</button><button class="btn btn-dark" id="logout">Log out</button>`;
+      document.getElementById("edit-profile").addEventListener("click", openProfileEditor);
+      document.getElementById("logout").addEventListener("click", async () => {
+        await fetch("/api/logout", { method: "POST" }); currentUser = null; location.reload();
+      });
+    }
+    await renderProfiles();
+  } catch { /* Backend may not be running when opening the HTML file directly. */ }
+}
+init();''',
+"README.md": r'''# Rishta Matrimonial Website
+
+A responsive full-stack matrimonial website starter with:
+- Modern Indian-inspired landing page and subtle animations
+- Signup and login with bcrypt password hashing
+- Session-based authentication
+- Profile creation and profile photo upload
+- SQLite database for user profiles
+- Public profile discovery cards
+
+## Requirements
+- Node.js 18 or newer
+- npm
+
+## Run locally
+1. Extract the ZIP and open this folder in VS Code.
+2. Open a terminal in this folder.
+3. Install dependencies:
+   ```bash
+   npm install
+   ```
+4. Copy `.env.example` to `.env` and set a long random `SESSION_SECRET`.
+5. Start the server:
+   ```bash
+   npm start
+   ```
+6. Visit `http://localhost:3000`.
+
+Do not open `public/index.html` directly. The browser must load the site through the Express server for the backend and API routes to work.
+
+## Where data is stored
+- SQLite database: `data/rishta.db`
+- Uploaded photos: `uploads/`
+
+These folders are created automatically when the server starts.
+
+## Important before public launch
+This is a learning/MVP starter, not a production-ready matrimonial platform. Before accepting real users:
+- Use HTTPS and set `NODE_ENV=production` and a strong `SESSION_SECRET`.
+- Add email/phone verification, password reset, CSRF protection, login rate limiting and abuse reporting.
+- Add moderation, blocking, profile visibility controls and consent-based photo handling.
+- Validate image contents (not only MIME headers), consider image resizing, and use private object storage for production.
+- Add privacy policy, terms, data deletion/export and an appropriate retention policy.
+- Use a managed database and persistent file storage when deploying. Local SQLite and local uploads may not persist on some hosting platforms.
+- Do not expose private contact details or exact addresses on public profile cards.
+
+## Current limitations
+The starter has basic account/profile functions. It does not yet include paid memberships, chat, match recommendations, admin moderation, identity verification, search filters, or matrimonial payment gateways. Those need separate implementation and security review.
+'''
+}
+for rel, content in files.items():
+    path = os.path.join(base, rel)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(content)
+open(os.path.join(base, "uploads", ".gitkeep"), "w").close()
+
+zip_path = "/mnt/data/rishta_matrimony_fullstack.zip"
+with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as z:
+    for root, dirs, filenames in os.walk(base):
+        for filename in filenames:
+            full = os.path.join(root, filename)
+            z.write(full, os.path.relpath(full, base))
+print(zip_path)
